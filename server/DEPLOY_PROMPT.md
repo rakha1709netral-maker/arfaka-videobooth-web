@@ -17,7 +17,7 @@ Repository ini private. Gunakan deploy key SSH read-only yang sudah ditambahkan 
 Sebelum clone, uji akses berikut. Jika gagal, berhenti dan laporkan error:
 
 ssh -o BatchMode=yes -T git@github.com
-git ls-remote git@github.com:rakha1709netral-maker/video-booth-360.git HEAD
+git ls-remote git@github.com:rakha1709netral-maker/arfaka-videobooth-web.git HEAD
 
 APP_DIR=/home/rakhayuda/video-booth
 if [ -d "$APP_DIR/.git" ]; then
@@ -25,7 +25,7 @@ if [ -d "$APP_DIR/.git" ]; then
   git -C "$APP_DIR" checkout main
   git -C "$APP_DIR" pull --ff-only origin main
 else
-  git clone --branch main git@github.com:rakha1709netral-maker/video-booth-360.git "$APP_DIR"
+  git clone --branch main git@github.com:rakha1709netral-maker/arfaka-videobooth-web.git "$APP_DIR"
 fi
 
 test -f "$APP_DIR/server/docker-compose.yml"
@@ -41,6 +41,10 @@ sudo docker compose up -d video-booth-api
 Pastikan container `video-booth-api` hidup dan uji:
 
 curl -fsS http://127.0.0.1:8091/healthz
+
+Pastikan worker FFmpeg tersedia di dalam container:
+
+sudo docker exec video-booth-api ffmpeg -version
 
 Tambahkan hanya satu route baru pada `/etc/cloudflared/config.yml`, sebelum fallback 404. Jangan menulis file tanpa `sudo`, dan jangan menampilkan credential tunnel:
 

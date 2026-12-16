@@ -3,3 +3,4 @@ verify_app.js
 node_modules/
 .DS_Store
 chrome-*-profile/
+server/data/

@@ -703,12 +703,15 @@ class BoothEvent {
 
 const JobState = Object.freeze({
   recorded: 'recorded',
+  serverUploading: 'serverUploading',
+  serverQueued: 'serverQueued',
   rendering: 'rendering',
   ready: 'ready',
   uploading: 'uploading',
   complete: 'complete',
   renderFailed: 'renderFailed',
   uploadFailed: 'uploadFailed',
+  serverError: 'serverError',
 });
 
 class CaptureJob {
@@ -726,6 +729,8 @@ class CaptureJob {
   get folderUrl() { return this.data.folderUrl ?? null; }
   get driveFileId() { return this.data.driveFileId ?? null; }
   get driveUrl() { return this.data.driveUrl ?? null; }
+  get serverJobId() { return this.data.serverJobId ?? null; }
+  get serverStatusUrl() { return this.data.serverStatusUrl ?? null; }
   get error() { return this.data.error ?? null; }
   get attempts() { return Number(this.data.attempts ?? 0); }
   get nextRetryAt() { return Number(this.data.nextRetryAt ?? 0); }
@@ -734,12 +739,15 @@ class CaptureJob {
   get stateLabel() {
     switch (this.state) {
       case JobState.recorded: return 'Menunggu render';
+      case JobState.serverUploading: return 'Mengirim rekaman ke Server…';
+      case JobState.serverQueued: return 'Menunggu di Server…';
       case JobState.rendering: return 'Rendering…';
       case JobState.ready: return 'Siap diunggah';
       case JobState.uploading: return 'Uploading ke Server…';
-      case JobState.complete: return 'Siap Scan!';
+      case JobState.complete: return 'Siap Unduh!';
       case JobState.renderFailed: return 'Render perlu diulang';
       case JobState.uploadFailed: return 'Upload tertunda';
+      case JobState.serverError: return 'Server gagal — kirim ulang';
       default: return String(this.state);
     }
   }
@@ -1212,10 +1220,18 @@ class BoothStore extends Listenable {
 
   async recoverInterruptedJobs() {
     for (const job of [...this.jobs]) {
-      if (job.state === JobState.rendering) {
+      if (job.state === JobState.serverUploading) {
+        await this.updateJob(job.id, { state: JobState.recorded, error: 'Pengiriman terputus; rekaman mentah siap dikirim ulang.' });
+      } else if (job.state === JobState.rendering && job.serverJobId) {
+        await this.updateJob(job.id, { state: JobState.serverQueued });
+      } else if (job.state === JobState.serverQueued && !job.serverJobId) {
+        await this.updateJob(job.id, { state: JobState.recorded });
+      } else if (job.state === JobState.rendering) {
         await this.updateJob(job.id, { state: JobState.recorded, error: 'Render terputus; dijadwalkan ulang.' });
-      } else if (job.state === JobState.uploading) {
-        await this.updateJob(job.id, { state: JobState.ready, error: null });
+      } else if ([JobState.ready, JobState.uploading, JobState.uploadFailed].includes(job.state)) {
+        await this.updateJob(job.id, { state: JobState.recorded, error: null });
+      } else if (job.state === JobState.renderFailed && job.data.incomplete !== true) {
+        await this.updateJob(job.id, { state: JobState.recorded, error: null });
       }
     }
   }
@@ -1241,18 +1257,10 @@ class DriveFailure extends Error {
 class ServerStorageService {
   constructor(store) {
     this.store = store;
-    this.chunkSize = 4 * 1024 * 1024;
   }
 
   get baseUrl() {
     return (this.store.serverUrl || getDefaultServerUrl()).replace(/\/$/, '');
-  }
-
-  _eventHeaders(eventId) {
-    return {
-      'X-Booth-Event-Token': eventId,
-      Accept: 'application/json',
-    };
   }
 
   async _json(response) {
@@ -1276,129 +1284,86 @@ class ServerStorageService {
     return Boolean(data.ok);
   }
 
-  async prepareEvent(store, eventId) {
-    const event = store.event(eventId);
-    await store.updateEvent(eventId, {
-      folderId: event.id,
-      folderUrl: `${this.baseUrl}/e/${event.id}`,
-      driveEmail: 'server',
+  async submitRenderJob(store, jobId, onProgress = () => {}) {
+    const job = store.job(jobId);
+    const rawVideo = await store.getFileBlob(job.sourcePath);
+    if (!rawVideo) throw new DriveFailure('Rekaman mentah tidak ditemukan di penyimpanan lokal.');
+
+    const form = new FormData();
+    const rawExtension = rawVideo.type.includes('mp4') ? 'mp4' : 'webm';
+    form.append('rawVideo', rawVideo, `${job.code}.${rawExtension}`);
+    form.append('recipe', JSON.stringify({
+      ...job.recipe.toJson(),
+      eventName: job.eventName,
+      audioStart: job.recipe.musicStartMs / 1000,
+      audioFadeIn: job.recipe.fadeMs / 1000,
+      audioFadeOut: job.recipe.fadeMs / 1000,
+    }));
+
+    if (job.recipe.framePath) {
+      const overlay = await store.getFileBlob(job.recipe.framePath);
+      if (!overlay) throw new DriveFailure('Overlay PNG event tidak ditemukan.');
+      form.append('overlay', overlay, 'overlay.png');
+    }
+    if (job.recipe.musicPath) {
+      const music = await store.getFileBlob(job.recipe.musicPath);
+      if (!music) throw new DriveFailure('Musik MP3 event tidak ditemukan.');
+      form.append('music', music, 'music.mp3');
+    }
+
+    const result = await new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      request.open('POST', `${this.baseUrl}/api/v1/render-jobs`);
+      request.setRequestHeader('Accept', 'application/json');
+      request.upload.onprogress = (event) => {
+        if (event.lengthComputable) onProgress(0.35 * event.loaded / event.total);
+      };
+      request.onerror = () => reject(new DriveFailure('Server tidak dapat dijangkau. Rekaman mentah tetap aman di browser.', { retryable: true }));
+      request.onload = () => {
+        let body = {};
+        try {
+          body = request.responseText ? JSON.parse(request.responseText) : {};
+        } catch (_) {
+          reject(new DriveFailure('Server mengirim respons yang tidak dapat dibaca.', { retryable: true }));
+          return;
+        }
+        if (request.status < 200 || request.status >= 300) {
+          reject(new DriveFailure(body.error || `Server video gagal merespons (${request.status}).`, {
+            retryable: request.status >= 500 || request.status === 408,
+          }));
+          return;
+        }
+        resolve(body);
+      };
+      request.send(form);
     });
+    if (!result.jobId || !result.shareUrl || !result.statusUrl) {
+      throw new DriveFailure('Server tidak mengembalikan informasi job render yang lengkap.', { retryable: true });
+    }
+    onProgress(0.35);
+    return result;
   }
 
-  async prepareSlots(store, eventId, count = 5) {
-    const event = store.event(eventId);
-    if (!event.driveReady) await this.prepareEvent(store, eventId);
+  async getRenderJobStatus(job) {
+    const statusUrl = job.serverStatusUrl ||
+      `${this.baseUrl}/api/v1/jobs/${encodeURIComponent(job.serverJobId)}`;
     let response;
     try {
-      response = await fetch(`${this.baseUrl}/api/v1/slots`, {
-        method: 'POST',
-        headers: {
-          ...this._eventHeaders(eventId),
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ count }),
-      });
+      response = await fetch(statusUrl, { method: 'GET', cache: 'no-store' });
     } catch (err) {
-      throw new DriveFailure(
-        `Server tidak dapat dijangkau (${err.message}). Video tetap aman tersimpan di browser.`,
-        { retryable: true }
-      );
+      throw new DriveFailure(`Status render server tidak dapat diperiksa (${err.message}).`, { retryable: true });
     }
-    const body = await this._json(response);
-    for (const slot of body.slots || []) {
-      await store.addSlot(
-        new SessionSlot({
-          id: slot.id,
-          eventId,
-          folderId: slot.id,
-          url: slot.url,
-        })
-      );
-    }
+    return this._json(response);
   }
 
-  async _ensureSlot(store, job) {
-    if (job.folderId != null) return;
-    let slot = await store.reserveSlot(job.eventId, job.id);
-    if (!slot) {
-      await this.prepareSlots(store, job.eventId, 1);
-      slot = await store.reserveSlot(job.eventId, job.id);
-    }
-    if (!slot) throw new DriveFailure('Slot video belum tersedia.');
-    await store.updateJob(job.id, {
-      folderId: slot.folderId,
-      folderUrl: slot.url,
-    });
-  }
-
-  async upload(store, jobId, onProgress) {
-    let job = store.job(jobId);
-    await this._ensureSlot(store, job);
-    job = store.job(jobId);
-    const outputPath = job.outputPath;
-    const slot = job.folderId;
-    if (!outputPath) throw new DriveFailure('Render video belum selesai.');
-    if (!slot) throw new DriveFailure('Slot video belum tersedia.');
-    const blob = await store.getFileBlob(outputPath);
-    if (!blob) throw new DriveFailure('File video tidak ditemukan.');
-
-    const size = blob.size;
-    let offset = 0;
-    while (offset < size) {
-      const end = Math.min(offset + this.chunkSize, size);
-      const chunk = blob.slice(offset, end);
-      let response;
-      try {
-        response = await fetch(`${this.baseUrl}/api/v1/videos/${slot}`, {
-          method: 'PUT',
-          headers: {
-            ...this._eventHeaders(job.eventId),
-            'Content-Type': blob.type || 'video/mp4',
-            'Content-Range': `bytes ${offset}-${end - 1}/${size}`,
-          },
-          body: chunk,
-        });
-      } catch (err) {
-        throw new DriveFailure(`Gagal mengunggah ke server: ${err.message}`, { retryable: true });
-      }
-      if (response.status === 409) {
-        const body = await this._json(response);
-        const received = Number(body.received);
-        if (!Number.isFinite(received) || received <= offset || received > size) {
-          throw new DriveFailure('Offset upload server tidak valid.', { retryable: true });
-        }
-        offset = received;
-        continue;
-      }
-      const body = await this._json(response);
-      offset = end;
-      onProgress(offset / size);
-      await store.updateJob(jobId, { uploadedBytes: offset });
-      if (body.state === 'ready') {
-        await store.updateJob(jobId, {
-          state: JobState.complete,
-          driveFileId: slot,
-          driveUrl: body.url || `${this.baseUrl}/v/${slot}`,
-          uploadedBytes: size,
-          attempts: 0,
-          nextRetryAt: 0,
-          error: null,
-        });
-      }
-    }
-    if (store.job(jobId).state !== JobState.complete) {
-      throw new DriveFailure('Server belum mengonfirmasi video selesai.', { retryable: true });
-    }
-  }
 }
 
 // ============================================================================
-// 6. MediaEngine (iOS MP4 & Android WebM + Speed, Boomerang, Filter, PNG, MP3)
+// 6. MediaEngine (camera format negotiation and media metadata probing)
 // ============================================================================
 class MediaEngine extends Listenable {
   constructor() {
     super();
-    this._cancelToken = null;
   }
 
   async probe(blob, hintDurationMs = 0) {
@@ -1477,21 +1442,6 @@ class MediaEngine extends Listenable {
     }
   }
 
-  _mapForwardMs(segments, trimStartMs, outputMs) {
-    let outCursor = 0;
-    let srcCursor = trimStartMs;
-    for (const seg of segments) {
-      const segOutMs = seg.outputMs;
-      if (outputMs <= outCursor + segOutMs || seg === segments[segments.length - 1]) {
-        const localOut = Math.max(0, Math.min(segOutMs, outputMs - outCursor));
-        return srcCursor + localOut * seg.speed;
-      }
-      outCursor += segOutMs;
-      srcCursor += seg.sourceMs;
-    }
-    return srcCursor;
-  }
-
   _pickRecorderMime() {
     const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '');
     const candidates = isIOS
@@ -1509,333 +1459,18 @@ class MediaEngine extends Listenable {
     return '';
   }
 
-  _cssFilter(filter, strength) {
-    if (filter === 'vivid') {
-      return `saturate(${Math.round(100 + 25 * strength)}%) contrast(${Math.round(100 + 12 * strength)}%)`;
-    }
-    if (filter === 'mono') {
-      return `grayscale(${Math.round(100 * strength)}%)`;
-    }
-    if (filter === 'warm') {
-      return `sepia(${Math.round(18 * strength)}%) saturate(${Math.round(100 + 8 * strength)}%) hue-rotate(${-Math.round(8 * strength)}deg)`;
-    }
-    if (filter === 'cool') {
-      return `saturate(${Math.round(100 + 5 * strength)}%) hue-rotate(${Math.round(12 * strength)}deg) brightness(${Math.round(100 + 3 * strength)}%)`;
-    }
-    return 'none';
-  }
-
-  async _mixAudioOffline(store, recipe, sourceBlob, totalMs) {
-    const sampleRate = 44100;
-    const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    if (!OfflineCtx) return null;
-    const length = Math.max(1, Math.ceil((totalMs / 1000) * sampleRate));
-    const offline = new OfflineCtx(2, length, sampleRate);
-    let hasAudio = false;
-
-    if (recipe.musicPath) {
-      const musicBlob = await store.getFileBlob(recipe.musicPath);
-      if (!musicBlob) throw new Error('Aset event tidak ditemukan: musicPath.');
-      const musicBuf = await offline.decodeAudioData(await musicBlob.arrayBuffer());
-      const startSec = recipe.musicStartMs / 1000;
-      if (startSec >= musicBuf.duration) throw new Error('Titik awal musik melewati akhir lagu.');
-      const availableSec = musicBuf.duration - startSec;
-      const totalSec = totalMs / 1000;
-      if (!recipe.loopMusic && availableSec + 0.05 < totalSec) {
-        throw new Error('Lagu terlalu pendek; aktifkan ulang musik.');
-      }
-
-      const masterGain = offline.createGain();
-      const fadeSec = Math.min(recipe.fadeMs / 1000, totalSec / 2);
-      const vol = recipe.musicVolume;
-      if (fadeSec > 0.01) {
-        masterGain.gain.setValueAtTime(0, 0);
-        masterGain.gain.linearRampToValueAtTime(vol, fadeSec);
-        masterGain.gain.setValueAtTime(vol, Math.max(fadeSec, totalSec - fadeSec));
-        masterGain.gain.linearRampToValueAtTime(0, totalSec);
-      } else {
-        masterGain.gain.setValueAtTime(vol, 0);
-      }
-      masterGain.connect(offline.destination);
-
-      let cursorSec = 0;
-      while (cursorSec < totalSec - 0.005) {
-        const playLen = Math.min(availableSec, totalSec - cursorSec);
-        const src = offline.createBufferSource();
-        src.buffer = musicBuf;
-        src.connect(masterGain);
-        src.start(cursorSec, startSec, playLen);
-        cursorSec += playLen;
-      }
-      hasAudio = true;
-    }
-
-    if (recipe.keepCameraAudio) {
-      try {
-        const camBuf = await offline.decodeAudioData(await sourceBlob.arrayBuffer());
-        let srcCursorSec = recipe.trimStartMs / 1000;
-        let outCursorSec = 0;
-        for (const seg of recipe.segments) {
-          const segSrcSec = seg.sourceMs / 1000;
-          const segOutSec = seg.outputMs / 1000;
-          if (srcCursorSec < camBuf.duration) {
-            const src = offline.createBufferSource();
-            src.buffer = camBuf;
-            src.playbackRate.value = seg.speed;
-            src.connect(offline.destination);
-            src.start(outCursorSec, srcCursorSec, Math.min(segSrcSec, camBuf.duration - srcCursorSec));
-          }
-          srcCursorSec += segSrcSec;
-          outCursorSec += segOutSec;
-        }
-        hasAudio = true;
-      } catch (_) {}
-    }
-
-    if (!hasAudio) return null;
-    return await offline.startRendering();
-  }
-
-  async render(store, job, onProgress) {
-    const recipe = job.recipe;
-    const validationErr = recipe.validate();
-    if (validationErr) throw new Error(validationErr);
-
-    const sourceBlob = await store.getFileBlob(job.sourcePath);
-    if (!sourceBlob) throw new Error('Klip asli tidak ditemukan.');
-
-    const info = await this.probe(sourceBlob, job.data.sourceDurationMs || 0);
-    if (info.durationMs + 34 < recipe.sourceMs + recipe.trimStartMs) {
-      throw new Error(
-        `Rekaman ${secondsLabel(info.durationMs)} terlalu pendek untuk preset ${secondsLabel(recipe.sourceMs + recipe.trimStartMs)}.`
-      );
-    }
-
-    let frameBitmap = null;
-    if (recipe.framePath) {
-      const frameBlob = await store.getFileBlob(recipe.framePath);
-      if (!frameBlob) throw new Error('Aset event tidak ditemukan: framePath.');
-      frameBitmap = await createImageBitmap(frameBlob);
-    }
-
-    const token = { cancelled: false };
-    this._cancelToken = token;
-
-    const width = recipe.width;
-    const height = recipe.height;
-    const fps = recipe.fps;
-    const forwardMs = Math.round(recipe.forwardUs / 1000);
-    const totalMs = recipe.outputMs;
-    const forwardFrames = Math.max(1, Math.round((forwardMs / 1000) * fps));
-
-    const workCanvas = document.createElement('canvas');
-    workCanvas.width = width;
-    workCanvas.height = height;
-    const wCtx = workCanvas.getContext('2d', {
-      willReadFrequently: recipe.filter === 'warm' || recipe.filter === 'cool',
-    });
-
-    const sourceUrl = URL.createObjectURL(sourceBlob);
-    const video = document.createElement('video');
-    video.muted = true;
-    video.playsInline = true;
-    video.setAttribute('webkit-playsinline', 'true');
-    video.preload = 'auto';
-    video.src = sourceUrl;
-
-    const frameBlobs = [];
-    const boomerangBitmaps = recipe.boomerang ? [] : null;
-    const cssFilter = this._cssFilter(recipe.filter, recipe.filterStrength);
-
-    try {
-      await new Promise((resolve, reject) => {
-        video.onloadeddata = resolve;
-        video.onerror = () => reject(new Error('Gagal memuat video sumber.'));
-      });
-
-      const vw = video.videoWidth || width;
-      const vh = video.videoHeight || height;
-      const scale = Math.max(width / vw, height / vh);
-      const drawW = vw * scale;
-      const drawH = vh * scale;
-      const drawX = (width - drawW) / 2;
-      const drawY = (height - drawH) / 2;
-
-      for (let f = 0; f < forwardFrames; f++) {
-        if (token.cancelled) throw new Error('Render dibatalkan.');
-        const outTimeMs = (f / fps) * 1000;
-        const srcTimeMs = Math.min(
-          Math.max(0, this._mapForwardMs(recipe.segments, recipe.trimStartMs, outTimeMs)),
-          Math.max(0, info.durationMs - 10)
-        );
-
-        await new Promise((resolve) => {
-          const targetSec = srcTimeMs / 1000;
-          if (Math.abs(video.currentTime - targetSec) < 0.004) {
-            resolve();
-            return;
-          }
-          const onSeeked = () => {
-            video.removeEventListener('seeked', onSeeked);
-            resolve();
-          };
-          video.addEventListener('seeked', onSeeked);
-          video.currentTime = targetSec;
-        });
-
-        wCtx.save();
-        wCtx.clearRect(0, 0, width, height);
-        wCtx.filter = cssFilter;
-        wCtx.drawImage(video, drawX, drawY, drawW, drawH);
-        wCtx.restore();
-
-        if (frameBitmap) {
-          wCtx.drawImage(frameBitmap, 0, 0, width, height);
-        }
-
-        const frameBlob = await new Promise((resolve) => workCanvas.toBlob(resolve, 'image/jpeg', 0.9));
-        if (boomerangBitmaps) {
-          boomerangBitmaps.push(await createImageBitmap(frameBlob));
-        } else {
-          frameBlobs.push(frameBlob);
-        }
-        onProgress(0.55 * ((f + 1) / forwardFrames));
-      }
-    } finally {
-      video.src = '';
-      URL.revokeObjectURL(sourceUrl);
-      if (frameBitmap) frameBitmap.close();
-    }
-
-    if (token.cancelled) throw new Error('Render dibatalkan.');
-    onProgress(0.60);
-    const mixedAudio = await this._mixAudioOffline(store, recipe, sourceBlob, totalMs);
-    if (token.cancelled) throw new Error('Render dibatalkan.');
-    onProgress(0.65);
-
-    const outCanvas = document.createElement('canvas');
-    outCanvas.width = width;
-    outCanvas.height = height;
-    const oCtx = outCanvas.getContext('2d');
-    const stream = outCanvas.captureStream(fps);
-
-    let audioCtx = null;
-    let audioSrc = null;
-    if (mixedAudio) {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      audioCtx = new AudioCtx();
-      const dest = audioCtx.createMediaStreamDestination();
-      audioSrc = audioCtx.createBufferSource();
-      audioSrc.buffer = mixedAudio;
-      audioSrc.connect(dest);
-      for (const track of dest.stream.getAudioTracks()) stream.addTrack(track);
-    }
-
-    const mimeType = this._pickRecorderMime();
-    const bitrate = width === 720 ? 3500000 : width === 1080 ? 6000000 : 12000000;
-    const recorder = new MediaRecorder(stream, {
-      ...(mimeType ? { mimeType } : {}),
-      videoBitsPerSecond: bitrate,
-    });
-    const chunks = [];
-    recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) chunks.push(e.data);
-    };
-
-    const sequenceIndices = [];
-    const forwardFrameCount = boomerangBitmaps ? boomerangBitmaps.length : frameBlobs.length;
-    for (let i = 0; i < forwardFrameCount; i++) sequenceIndices.push(i);
-    if (recipe.boomerang) {
-      for (let i = forwardFrameCount - 1; i >= 0; i--) sequenceIndices.push(i);
-    }
-
-    if (boomerangBitmaps) {
-      oCtx.drawImage(boomerangBitmaps[sequenceIndices[0]], 0, 0, width, height);
-    } else {
-      const firstBmp = await createImageBitmap(frameBlobs[sequenceIndices[0]]);
-      oCtx.drawImage(firstBmp, 0, 0, width, height);
-      firstBmp.close();
-    }
-
-    const stopped = new Promise((resolve, reject) => {
-      recorder.onstop = resolve;
-      recorder.onerror = (ev) => reject(ev.error || new Error('MediaRecorder gagal.'));
-    });
-
-    recorder.start(200);
-    if (audioSrc && audioCtx) {
-      if (audioCtx.state === 'suspended') await audioCtx.resume();
-      audioSrc.start();
-    }
-
-    const startTime = performance.now();
-    const totalFramesOut = sequenceIndices.length;
-    const frameIntervalMs = 1000 / fps;
-
-    try {
-      for (let idx = 0; idx < totalFramesOut; idx++) {
-        if (token.cancelled) throw new Error('Render dibatalkan.');
-        const targetTime = startTime + idx * frameIntervalMs;
-        const waitMs = targetTime - performance.now();
-        if (waitMs > 2) await new Promise((r) => setTimeout(r, waitMs));
-        if (boomerangBitmaps) {
-          oCtx.drawImage(boomerangBitmaps[sequenceIndices[idx]], 0, 0, width, height);
-        } else {
-          const bmp = await createImageBitmap(frameBlobs[sequenceIndices[idx]]);
-          oCtx.drawImage(bmp, 0, 0, width, height);
-          bmp.close();
-        }
-        onProgress(0.65 + 0.35 * ((idx + 1) / totalFramesOut));
-      }
-      const remain = startTime + totalMs - performance.now();
-      if (remain > 0) await new Promise((r) => setTimeout(r, remain));
-    } finally {
-      if (recorder.state !== 'inactive') recorder.stop();
-      if (audioSrc) try { audioSrc.stop(); } catch (_) {}
-      if (audioCtx) await audioCtx.close().catch(() => {});
-      stream.getTracks().forEach((t) => t.stop());
-      if (boomerangBitmaps) {
-        for (const bmp of boomerangBitmaps) bmp.close();
-      }
-    }
-
-    await stopped;
-    if (token.cancelled) throw new Error('Render dibatalkan.');
-
-    const outputBlob = new Blob(chunks, { type: mimeType || 'video/webm' });
-    if (outputBlob.size < 1024) throw new Error('Video hasil render tidak memiliki frame.');
-
-    const outPath = `captures/${job.id}/result.mp4`;
-    await store.putFile(outPath, outputBlob);
-    const actualInfo = await this.probe(outputBlob, totalMs);
-
-    if (this._cancelToken === token) this._cancelToken = null;
-    return {
-      outputPath: outPath,
-      durationMs: actualInfo.durationMs || totalMs,
-      width: actualInfo.width || width,
-      height: actualInfo.height || height,
-      mimeType: outputBlob.type,
-    };
-  }
-
-  cancel() {
-    if (this._cancelToken) this._cancelToken.cancelled = true;
-  }
 }
 
 // ============================================================================
 // 7. JobQueue & AppServices
 // ============================================================================
 class JobQueue extends Listenable {
-  constructor(store, engine, storage) {
+  constructor(store, storage) {
     super();
     this.store = store;
-    this.engine = engine;
     this.storage = storage;
     this.progress = {};
     this._renderBusy = false;
-    this._uploadBusy = false;
     this.capturing = false;
     this._activeJobIds = new Set();
     this._deletingJobIds = new Set();
@@ -1844,7 +1479,7 @@ class JobQueue extends Listenable {
   }
 
   get rendering() { return this._renderBusy; }
-  get busy() { return this._renderBusy || this._uploadBusy || this.capturing; }
+  get busy() { return this._renderBusy || this.capturing; }
 
   async start() {
     await this.store.recoverInterruptedJobs();
@@ -1867,22 +1502,12 @@ class JobQueue extends Listenable {
     const oldest = [...this.store.jobs].reverse();
     if (!this._renderBusy && !this.capturing) {
       for (const job of oldest) {
-        if (job.state === JobState.recorded && !this._isDeleting(job)) {
+        const shouldSubmit = this.store.autoUpload && job.state === JobState.recorded;
+        const shouldPoll = [JobState.serverQueued].includes(job.state) ||
+          (job.state === JobState.rendering && job.serverJobId);
+        if (shouldSubmit || shouldPoll) {
+          if (this._isDeleting(job)) continue;
           this._render(job);
-          break;
-        }
-      }
-    }
-    if (!this._uploadBusy && this.store.autoUpload) {
-      for (const job of oldest) {
-        if (
-          !this._isDeleting(job) &&
-          (job.state === JobState.ready ||
-            (job.state === JobState.uploadFailed &&
-              job.nextRetryAt > 0 &&
-              job.nextRetryAt <= Date.now()))
-        ) {
-          this._upload(job);
           break;
         }
       }
@@ -1894,21 +1519,68 @@ class JobQueue extends Listenable {
     this._renderBusy = true;
     this.notifyListeners();
     try {
-      await this.store.updateJob(job.id, { state: JobState.rendering, error: null });
-      const result = await this.engine.render(this.store, this.store.job(job.id), (p) => {
-        this.progress[job.id] = p;
-        this.notifyListeners();
-      });
-      await this.store.updateJob(job.id, {
-        state: JobState.ready,
-        outputPath: result.outputPath,
-        actualDurationMs: result.durationMs,
-        actualWidth: result.width,
-        actualHeight: result.height,
-        outputMimeType: result.mimeType,
-      });
+      let current = this.store.job(job.id);
+      if (!current.serverJobId) {
+        await this.store.updateJob(job.id, {
+          state: JobState.serverUploading,
+          error: null,
+          serverProgress: 0,
+        });
+        const remote = await this.storage.submitRenderJob(this.store, job.id, (p) => {
+          this.progress[job.id] = p;
+          this.notifyListeners();
+        });
+        await this.store.updateJob(job.id, {
+          state: JobState.serverQueued,
+          serverJobId: remote.jobId,
+          serverStatusUrl: remote.statusUrl,
+          driveUrl: remote.shareUrl,
+          shareUrl: remote.shareUrl,
+          serverStatus: 'queued',
+          serverProgress: 0,
+          error: null,
+        });
+      }
+
+      while (true) {
+        current = this.store.job(job.id);
+        const status = await this.storage.getRenderJobStatus(current);
+        const progress = 0.35 + 0.65 * Math.max(0, Math.min(1, Number(status.progress || 0)));
+        this.progress[job.id] = progress;
+
+        if (status.status === 'done') {
+          await this.store.updateJob(job.id, {
+            state: JobState.complete,
+            serverStatus: 'done',
+            serverProgress: 1,
+            driveUrl: status.shareUrl || current.driveUrl,
+            serverDownloadUrl: status.downloadUrl || null,
+            error: null,
+          });
+          break;
+        }
+        if (status.status === 'error') {
+          await this.store.updateJob(job.id, {
+            state: JobState.serverError,
+            serverStatus: 'error',
+            error: status.error || 'Render server gagal.',
+          });
+          break;
+        }
+
+        await this.store.updateJob(job.id, {
+          state: status.status === 'rendering' ? JobState.rendering : JobState.serverQueued,
+          serverStatus: status.status,
+          serverProgress: progress,
+          error: null,
+        });
+        await new Promise((resolve) => setTimeout(resolve, 1800));
+      }
     } catch (err) {
-      await this.store.updateJob(job.id, { state: JobState.renderFailed, error: formatError(err) });
+      await this.store.updateJob(job.id, {
+        state: JobState.serverError,
+        error: formatError(err),
+      });
     } finally {
       this._activeJobIds.delete(job.id);
       this._renderBusy = false;
@@ -1918,60 +1590,34 @@ class JobQueue extends Listenable {
     }
   }
 
-  async _upload(job) {
-    this._activeJobIds.add(job.id);
-    this._uploadBusy = true;
-    this.notifyListeners();
-    try {
-      await this.store.updateJob(job.id, { state: JobState.uploading, error: null });
-      await this.storage.upload(this.store, job.id, (p) => {
-        this.progress[job.id] = p;
-        this.notifyListeners();
-      });
-    } catch (err) {
-      const retryable = err instanceof DriveFailure ? err.retryable : true;
-      const attempts = job.attempts + 1;
-      const delaySec = Math.min(600, 15 * Math.pow(2, Math.min(attempts - 1, 6)));
-      await this.store.updateJob(job.id, {
-        state: JobState.uploadFailed,
-        error: formatError(err),
-        attempts,
-        nextRetryAt: retryable ? Date.now() + delaySec * 1000 : 0,
-      });
-    } finally {
-      this._activeJobIds.delete(job.id);
-      this._uploadBusy = false;
-      delete this.progress[job.id];
-      this.notifyListeners();
-      this.kick();
-    }
-  }
-
-  async uploadNow(id) {
-    const job = this.store.job(id);
-    if (this._uploadBusy || job.state === JobState.uploading || job.state === JobState.complete) return;
-    await this._upload(job);
-  }
-
   async retry(id) {
     const job = this.store.job(id);
-    if ([JobState.rendering, JobState.uploading, JobState.complete].includes(job.state)) return;
-    const willUpload = job.outputPath != null;
-    await this.store.updateJob(id, {
-      state: willUpload ? JobState.ready : JobState.recorded,
-      error: null,
-      attempts: 0,
-      nextRetryAt: 0,
-    });
-    if (willUpload && !this._uploadBusy) {
-      await this._upload(this.store.job(id));
+    if (this._renderBusy || [JobState.serverUploading, JobState.rendering, JobState.uploading, JobState.complete].includes(job.state)) return;
+    this._renderBusy = true;
+    try {
+      await this.store.updateJob(id, {
+        state: JobState.recorded,
+        serverJobId: null,
+        serverStatusUrl: null,
+        serverStatus: null,
+        serverProgress: 0,
+        driveUrl: null,
+        shareUrl: null,
+        serverDownloadUrl: null,
+        error: null,
+        attempts: 0,
+        nextRetryAt: 0,
+      });
+    } finally {
+      this._renderBusy = false;
     }
+    await this._render(this.store.job(id));
   }
 
   async deleteJob(id) {
     if (this._activeJobIds.has(id) || this._deletingJobIds.has(id)) return false;
     const job = this.store.jobs.find((j) => j.id === id);
-    if (!job || job.state === JobState.rendering || job.state === JobState.uploading) return false;
+    if (!job || [JobState.serverUploading, JobState.serverQueued, JobState.rendering, JobState.uploading].includes(job.state)) return false;
     this._deletingJobIds.add(id);
     this.notifyListeners();
     try {
@@ -1991,6 +1637,8 @@ class JobQueue extends Listenable {
       eventJobs.some(
         (j) =>
           this._activeJobIds.has(j.id) ||
+          j.state === JobState.serverUploading ||
+          j.state === JobState.serverQueued ||
           j.state === JobState.rendering ||
           j.state === JobState.uploading
       )
@@ -2024,8 +1672,6 @@ class AppServices {
     {
       recipe = null,
       existingSource = null,
-      folderId = null,
-      folderUrl = null,
       preserveIncomplete = false,
       hintDurationMs = 0,
     } = {}
@@ -2050,7 +1696,6 @@ class AppServices {
       .toUpperCase()}`;
 
     const localPath = existingSource || (await this.store.putFile(`captures/${id}/source.mp4`, sourceBlob));
-    const slot = folderId == null ? await this.store.reserveSlot(event.id, id) : null;
 
     const warnings = [];
     if (info.frameRate > 0 && info.frameRate < selectedRecipe.minimumCaptureFps()) {
@@ -2081,8 +1726,6 @@ class AppServices {
         error: incomplete
           ? 'Rekaman terputus sebelum durasi preset terpenuhi. Klip asli sudah disimpan; gunakan Bagikan rekaman asli untuk mengambilnya, lalu rekam ulang.'
           : null,
-        folderId: folderId ?? slot?.folderId ?? null,
-        folderUrl: folderUrl ?? slot?.url ?? null,
         captureFrameRate: info.frameRate,
         sourceWarning: warnings.length ? warnings.join(' ') : null,
       })
@@ -2218,31 +1861,28 @@ function renderSectionTitleHtml(title, subtitle = null) {
 function renderPipelineStepsHtml(job) {
   const s = job.state;
   const rState =
-    s === JobState.rendering || s === JobState.recorded
-      ? 'active'
-      : [JobState.ready, JobState.uploading, JobState.complete, JobState.uploadFailed].includes(s)
-      ? 'done'
-      : '';
-  const uState =
-    s === JobState.uploading
+    [JobState.recorded, JobState.serverUploading, JobState.serverQueued, JobState.rendering].includes(s)
       ? 'active'
       : s === JobState.complete
-      ? 'done'
-      : '';
-  const qState = s === JobState.complete ? 'done' : '';
+        ? 'done'
+        : '';
+  const uState = s === JobState.serverUploading
+    ? 'active'
+    : [JobState.serverQueued, JobState.rendering, JobState.complete].includes(s) ? 'done' : '';
+  const qState = job.driveUrl ? 'done' : '';
 
   return `
     <div class="pipeline-steps">
-      <div class="pipe-step ${rState}">1. Rendering</div>
-      <div class="pipe-step ${uState}">2. Uploading</div>
-      <div class="pipe-step ${qState}">3. Siap Scan!</div>
+      <div class="pipe-step ${uState}">1. Upload Raw</div>
+      <div class="pipe-step ${rState}">2. Render FFmpeg</div>
+      <div class="pipe-step ${qState}">3. Siap Unduh!</div>
     </div>
   `;
 }
 
 function renderJobTileHtml(job, progress) {
   const isComplete = job.state === JobState.complete;
-  const busy = job.state === JobState.rendering || job.state === JobState.uploading;
+  const busy = [JobState.serverUploading, JobState.serverQueued, JobState.rendering, JobState.uploading].includes(job.state);
   return `
     <div class="booth-card clickable p-4" data-job-open="${escapeHtml(job.id)}">
       <div class="flex items-center gap-3.5">
@@ -2457,7 +2097,7 @@ class BoothUI {
           <div class="text-xs font-bold tracking-[3px] text-cyan-300 mb-2">KINETIC BENTO STUDIO</div>
           <h2 class="headline-large">Siap Melayani Event<br /><span class="gradient-text">360° Video Booth</span></h2>
           <p class="text-white/60 text-sm mt-4 leading-relaxed">
-            Buat event pertama di panel kiri untuk mengatur pola kecepatan slow-mo/fast-spin, frame PNG, musik MP3, dan auto-upload QR.
+            Buat event pertama di panel kiri untuk mengatur pola kecepatan, frame PNG, musik MP3, dan render FFmpeg server.
           </p>
           <div class="flex gap-3 mt-6">
             <button type="button" id="stage-create-btn" class="btn-filled">${iconHtml('add')}<span>Buat Event Pertama</span></button>
@@ -2522,7 +2162,7 @@ class BoothUI {
 
           <div class="glass-card p-4 flex items-center justify-between gap-3">
             <div class="min-w-0">
-              <div class="text-xs font-bold text-white/85">Server Upload &amp; QR Sharing</div>
+              <div class="text-xs font-bold text-white/85">Server FFmpeg &amp; QR Sharing</div>
               <div class="text-xs text-white/50 truncate mt-0.5">${escapeHtml(this.app.store.serverUrl)}</div>
             </div>
             <button type="button" id="stage-open-event" class="btn-tonal shrink-0">Buka Event</button>
@@ -2598,7 +2238,6 @@ class BoothUI {
         const videoCount = this.app.store.jobs.filter((j) => j.eventId === ev.id).length;
         const d = ev.createdAt;
         const dateStr = `${d.getDate()}/${d.getMonth() + 1}/${d.getFullYear()}`;
-        const slotsReady = this.app.store.availableSlots(ev.id);
         html += `
           <div class="booth-card clickable p-5 mt-4" data-event-open="${escapeHtml(ev.id)}">
             <div class="flex items-start justify-between gap-3">
@@ -2613,8 +2252,8 @@ class BoothUI {
             </div>
             <hr class="divider" />
             <div class="flex items-center gap-2 text-xs text-white/60">
-              <span class="${ev.driveReady ? 'text-cyan-300' : 'text-white/55'}">${iconHtml(ev.driveReady ? 'cloudDone' : 'phone')}</span>
-              <span>${ev.driveReady ? `Server terhubung · ${slotsReady} QR siap` : 'Tersimpan lokal (IndexedDB)'}</span>
+              <span class="text-cyan-300">${iconHtml('cloudUploadOutline')}</span>
+              <span>Raw video tersimpan lokal · antrean FFmpeg server</span>
             </div>
           </div>
         `;
@@ -2656,7 +2295,7 @@ class BoothUI {
     const store = this.app.store;
     this.homeBody.innerHTML = `
       <div class="p-4 pb-24">
-        ${renderSectionTitleHtml('Server Video &amp; QR Upload', 'Otomatis mengunggah hasil render untuk link QR tamu.')}
+        ${renderSectionTitleHtml('Server FFmpeg &amp; QR Upload', 'Kirim video mentah, lalu FFmpeg merender di server.')}
         <div class="booth-card p-5 flex flex-col items-stretch">
           <div class="field-box">
             <label class="field-label" for="setting-server-url">Alamat Server Backend</label>
@@ -2671,7 +2310,7 @@ class BoothUI {
           <label class="switch-row mt-3">
             <div>
               <div class="text-sm font-semibold">Auto-upload ke server</div>
-              <div class="text-xs text-white/55">Langsung upload setelah render selesai</div>
+              <div class="text-xs text-white/55">Upload video mentah + resep setelah rekam</div>
             </div>
             <input id="setting-auto-upload" type="checkbox" class="switch-input" ${store.autoUpload ? 'checked' : ''} />
             <span class="switch-track"><span class="switch-thumb"></span></span>
@@ -2785,7 +2424,6 @@ class BoothUI {
   _createEventPageObject(eventId) {
     const el = document.createElement('div');
     el.className = 'subpage-layer';
-    let preparing = false;
     let importing = false;
 
     const render = () => {
@@ -2805,7 +2443,6 @@ class BoothUI {
       }
 
       const jobs = this.app.store.jobs.filter((j) => j.eventId === event.id);
-      const availSlots = this.app.store.availableSlots(event.id);
       const prevScroll = el.querySelector('.scaffold-body')?.scrollTop || 0;
 
       el.innerHTML = `
@@ -2876,35 +2513,7 @@ class BoothUI {
               </div>
             </div>
 
-            ${renderSectionTitleHtml('Ambil Hasil Lewat QR', 'Video otomatis diunggah ke server Video Booth.')}
-            <div class="booth-card p-5 flex flex-col items-stretch">
-              <div class="flex items-center gap-3">
-                <span class="text-cyan-300">${iconHtml(event.driveReady ? 'cloudDone' : 'cloudOutline')}</span>
-                <span class="font-bold text-sm">${
-                  event.driveReady ? `${availSlots} slot QR sesi siap` : 'Siapkan slot QR sebelum event'
-                }</span>
-              </div>
-              <p class="text-white/60 text-xs leading-relaxed mt-2.5">
-                QR sesi membuka halaman download video di server. Slot disiapkan lebih dulu agar siap pakai saat booth ramai.
-              </p>
-              <button type="button" id="ep-prepare-slots" class="btn-tonal mt-4" ${preparing ? 'disabled' : ''}>
-                ${preparing ? '<span class="spinner sm"></span>' : iconHtml('cloudUploadOutline')}
-                <span>${
-                  preparing
-                    ? 'Menyiapkan slot…'
-                    : event.driveReady
-                    ? 'Siapkan 5 QR Sesi Lagi'
-                    : 'Siapkan 5 QR Sesi'
-                }</span>
-              </button>
-              ${
-                event.folderUrl
-                  ? `<button type="button" id="ep-event-qr" class="btn-text mt-2">${iconHtml('qrCode')}<span>QR Galeri Event</span></button>`
-                  : ''
-              }
-            </div>
-
-            ${renderSectionTitleHtml('Hasil Sesi', `${jobs.length} video`)}
+            ${renderSectionTitleHtml('Hasil Sesi', `${jobs.length} video · render FFmpeg server`)}
             ${
               jobs.length === 0
                 ? '<div class="py-5 text-white/55 text-sm">Hasil sesi pertama akan tampil di sini.</div>'
@@ -2955,30 +2564,6 @@ class BoothUI {
           render();
         }
       };
-
-      el.querySelector('#ep-prepare-slots').onclick = async () => {
-        preparing = true;
-        render();
-        try {
-          await this.app.drive.prepareSlots(this.app.store, event.id);
-          showSnack('Server dan slot QR sesi siap!');
-        } catch (err) {
-          showError(err);
-        } finally {
-          preparing = false;
-          render();
-        }
-      };
-
-      const qrBtn = el.querySelector('#ep-event-qr');
-      if (qrBtn) {
-        qrBtn.onclick = () =>
-          showQrSheet({
-            url: event.folderUrl,
-            title: 'Semua hasil event',
-            subtitle: 'Siapa saja yang memiliki link dapat melihat video event ini.',
-          });
-      }
 
       const listEl = el.querySelector('#ep-jobs-list');
       if (listEl) this._bindJobTileEvents(listEl);
@@ -4140,7 +3725,7 @@ class BoothUI {
             }</div>
             <div class="mt-4">${renderDurationSummaryHtml(event.recipe)}</div>
             <p class="text-xs text-white/55 mt-4 leading-relaxed">
-              Cue remote rig muncul pada angka <strong class="text-cyan-300">${event.cueAtSeconds}</strong>. Setelah selesai merekam, sistem otomatis merender dan mengunggah untuk membuat QR client.
+              Cue remote rig muncul pada angka <strong class="text-cyan-300">${event.cueAtSeconds}</strong>. Setelah rekaman mentah dikirim, server menyiapkan QR dan merender MP4 dengan FFmpeg.
             </p>
           </div>
         </div>
@@ -4280,8 +3865,6 @@ class BoothUI {
           {
             recipe: job.recipe.withChanges({ trimStartMs: Math.round(trimMs) }),
             existingSource: job.sourcePath,
-            folderId: job.folderId,
-            folderUrl: job.folderUrl,
             hintDurationMs: info.durationMs,
           }
         );
@@ -4305,12 +3888,11 @@ class BoothUI {
       }
 
       el.querySelector('#rev-title').textContent = `Sesi ${job.code}`;
-      const outputUrl = job.outputPath ? await this.app.store.getFileUrl(job.outputPath) : null;
+      const outputUrl = await this.app.store.getFileUrl(job.outputPath || job.sourcePath);
       const progress = this.app.queue.progress[job.id];
       const canRetry =
-        (job.state === JobState.renderFailed && job.data.incomplete !== true) ||
-        job.state === JobState.uploadFailed;
-      const canUploadNow = job.state === JobState.ready && job.outputPath != null;
+        [JobState.recorded, JobState.ready, JobState.uploading, JobState.uploadFailed, JobState.serverError].includes(job.state) ||
+        (job.state === JobState.renderFailed && job.data.incomplete !== true);
 
       if (outputUrl) {
         if (loadedUrl !== outputUrl) {
@@ -4328,7 +3910,7 @@ class BoothUI {
         placeholderEl.classList.remove('hidden');
         placeholderEl.innerHTML = `
           ${
-            job.state === JobState.rendering || job.state === JobState.recorded
+            [JobState.serverUploading, JobState.serverQueued, JobState.rendering, JobState.recorded].includes(job.state)
               ? '<div class="spinner"></div>'
               : `<span class="text-cyan-300">${ICONS.movie}</span>`
           }
@@ -4369,9 +3951,15 @@ class BoothUI {
           job.driveUrl
             ? `
               <div class="bento-hero mt-4 text-center">
-                <div class="text-[11px] font-bold tracking-[2px] text-cyan-300">QR VIDEO SIAP SCAN!</div>
+                <div class="text-[11px] font-bold tracking-[2px] text-cyan-300">${
+                  job.state === JobState.complete ? 'VIDEO SIAP DIUNDUH!' : 'LINK QR SESI AKTIF'
+                }</div>
                 <div class="qr-frame mt-3 mx-auto">${QR.toSvg(job.driveUrl, 200)}</div>
-                <p class="text-xs text-white/65 mt-3">Tamu tinggal scan untuk preview &amp; download langsung.</p>
+                <p class="text-xs text-white/65 mt-3">${
+                  job.state === JobState.complete
+                    ? 'Tamu tinggal scan untuk preview dan unduh video HD.'
+                    : `Status server: ${escapeHtml(job.stateLabel)} QR ini bisa langsung dibagikan.`
+                }</p>
                 <div class="flex gap-2.5 mt-4">
                   <button type="button" id="rev-inline-copy" class="btn-outlined flex-1">${iconHtml('copy')}<span>Salin Link</span></button>
                   <button type="button" id="rev-qr-video" class="btn-filled flex-1">${iconHtml('qrCode')}<span>Perbesar QR</span></button>
@@ -4380,36 +3968,29 @@ class BoothUI {
             `
             : ''
         }
+        ${
+          job.state === JobState.complete && job.data.serverDownloadUrl
+            ? `<a class="btn-filled btn-full mt-3" href="${escapeHtml(job.data.serverDownloadUrl)}" download="video-booth-${escapeHtml(job.code)}.mp4">${iconHtml('download')}<span>Unduh Video HD dari Server</span></a>`
+            : ''
+        }
 
         <div class="mt-4 flex flex-col gap-2.5">
           ${
             !job.driveUrl
-              ? `<button type="button" id="rev-qr-video" class="btn-filled btn-full" disabled>${iconHtml('qrCode')}<span>QR Video Menunggu Upload…</span></button>`
-              : ''
-          }
-
-          ${
-            canUploadNow
-              ? `<button type="button" id="rev-upload-now" class="btn-tonal btn-full">${iconHtml('cloudUploadOutline')}<span>Unggah ke Server Sekarang</span></button>`
-              : ''
-          }
-
-          ${
-            job.folderUrl
-              ? `<button type="button" id="rev-qr-folder" class="btn-outlined btn-full">${iconHtml('folderOpen')}<span>QR Folder Sesi · Ambil Nanti</span></button>`
+              ? `<button type="button" id="rev-qr-video" class="btn-filled btn-full" disabled>${iconHtml('qrCode')}<span>QR dibuat setelah job diterima server…</span></button>`
               : ''
           }
 
           ${
             canRetry
-              ? `<button type="button" id="rev-retry" class="btn-filled btn-full">${iconHtml('refresh')}<span>Coba Upload Ulang</span></button>`
+              ? `<button type="button" id="rev-retry" class="btn-filled btn-full">${iconHtml('refresh')}<span>Kirim Ulang ke Server</span></button>`
               : ''
           }
 
           ${
-            job.outputPath || job.data.incomplete === true
+            job.sourcePath
               ? `<button type="button" id="rev-share" class="btn-outlined btn-full">${iconHtml('download')}<span>${
-                  job.outputPath == null ? 'Unduh Rekaman Asli' : 'Unduh Langsung / Bagikan'
+                  job.outputPath == null ? 'Unduh Rekaman Mentah / Bagikan' : 'Unduh Langsung / Bagikan'
                 }</span></button>`
               : ''
           }
@@ -4422,13 +4003,14 @@ class BoothUI {
         </div>
       `;
 
-      // Automatically surface large QR sheet once when upload completes while viewing ReviewPage
-      if (job.state === JobState.complete && job.driveUrl && !autoQrShown && window.innerWidth < 1024) {
+      if (job.driveUrl && !autoQrShown && window.innerWidth < 1024) {
         autoQrShown = true;
         showQrSheet({
           url: job.driveUrl,
-          title: 'Video Kamu Siap!',
-          subtitle: `Scan QR untuk preview dan unduh video sesi ${job.code}.`,
+          title: job.state === JobState.complete ? 'Video Kamu Siap!' : 'Link QR Siap!',
+          subtitle: job.state === JobState.complete
+            ? `Scan QR untuk preview dan unduh video sesi ${job.code}.`
+            : `QR sesi ${job.code} siap. Halaman otomatis menampilkan video setelah render server selesai.`,
         });
       }
 
@@ -4445,28 +4027,10 @@ class BoothUI {
         qrVideoBtn.onclick = () =>
           showQrSheet({
             url: job.driveUrl,
-            title: 'Video Kamu Siap!',
-            subtitle: `Scan untuk membuka dan mengunduh video sesi ${job.code}.`,
-          });
-      }
-
-      const uploadNowBtn = el.querySelector('#rev-upload-now');
-      if (uploadNowBtn) {
-        uploadNowBtn.onclick = async () => {
-          try { await this.app.queue.uploadNow(job.id); } catch (err) { showError(err); }
-        };
-      }
-
-      const qrFolderBtn = el.querySelector('#rev-qr-folder');
-      if (qrFolderBtn) {
-        qrFolderBtn.onclick = () =>
-          showQrSheet({
-            url: job.folderUrl,
-            title: 'Simpan Link Sesi Kamu',
-            subtitle:
-              job.state === JobState.complete
-                ? `Video sesi ${job.code} sudah tersedia di link ini.`
-                : `Video sesi ${job.code} sedang diproses. Simpan link ini, lalu refresh setelah upload selesai.`,
+            title: job.state === JobState.complete ? 'Video Kamu Siap!' : 'Link QR Sesi Siap',
+            subtitle: job.state === JobState.complete
+              ? `Scan untuk membuka dan mengunduh video sesi ${job.code}.`
+              : 'Status halaman QR akan diperbarui otomatis saat FFmpeg selesai.',
           });
       }
 
@@ -4534,7 +4098,12 @@ class BoothUI {
         };
       }
       const stDl = stageEl.querySelector('#st-dl-btn');
-      if (stDl) stDl.onclick = () => downloadOrShare(job);
+      if (stDl) {
+        stDl.onclick = () => {
+          if (job.data.serverDownloadUrl) window.open(job.data.serverDownloadUrl, '_blank', 'noopener,noreferrer');
+          else downloadOrShare(job);
+        };
+      }
     };
 
     render();
@@ -4559,7 +4128,7 @@ async function bootstrap() {
     const store = await BoothStore.open();
     const media = new MediaEngine();
     const storage = new ServerStorageService(store);
-    const queue = new JobQueue(store, media, storage);
+    const queue = new JobQueue(store, storage);
     const app = new AppServices(store, media, storage, queue);
 
     await minDelay;

@@ -1,7 +1,9 @@
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const appUrl = process.argv[2] || 'http://127.0.0.1:8088/';
+const cdpUrl = process.env.CDP_URL || 'http://127.0.0.1:9222';
 
 async function main() {
-  const targets = await fetch('http://127.0.0.1:9222/json').then((res) => res.json());
+  const targets = await fetch(`${cdpUrl}/json`).then((res) => res.json());
   const target = targets.find((item) => item.type === 'page');
   if (!target) throw new Error('Chrome page target not found.');
 
@@ -49,7 +51,7 @@ async function main() {
 
   await send('Runtime.enable');
   await send('Page.enable');
-  await send('Page.navigate', { url: 'http://127.0.0.1:8088/' });
+  await send('Page.navigate', { url: appUrl });
   await sleep(2500);
 
   const startup = await evaluate(`({
@@ -60,6 +62,16 @@ async function main() {
 
   if (startup.appHidden) throw new Error('Booth app is still hidden after startup.');
   if (!startup.createButton) throw new Error('Create Event button was not rendered.');
+
+  await evaluate(`document.querySelector('.nav-dest[data-tab="2"]').click()`);
+  await sleep(250);
+  await evaluate(`(() => {
+    const autoUpload = document.getElementById('setting-auto-upload');
+    if (autoUpload?.checked) autoUpload.click();
+    document.querySelector('.nav-dest[data-tab="0"]').click();
+    return true;
+  })()`);
+  await sleep(250);
 
   await evaluate(`document.getElementById('empty-create-event').click()`);
   await sleep(500);
