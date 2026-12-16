@@ -468,8 +468,8 @@ class RenderRecipe {
     keepCameraAudio = false,
     fadeMs = 500,
     trimStartMs = 0,
-    width = 1080,
-    height = 1920,
+    width = 720,
+    height = null,
     fps = 30,
     boomerang = false,
     filter = 'original',
@@ -484,8 +484,12 @@ class RenderRecipe {
     this.keepCameraAudio = Boolean(keepCameraAudio);
     this.fadeMs = Number(fadeMs ?? 500);
     this.trimStartMs = Number(trimStartMs ?? 0);
-    this.width = Number(width ?? 1080);
-    this.height = Number(height ?? 1920);
+    this.width = Number(width ?? 720);
+    this.height =
+      this.width === 720 ? 1280 :
+      this.width === 1080 ? 1920 :
+      this.width === 2160 ? 3840 :
+      1280;
     this.fps = Number(fps ?? 30);
     this.boomerang = Boolean(boomerang);
     this.filter = filter || 'original';
@@ -619,7 +623,7 @@ class RenderRecipe {
       keepCameraAudio: json.keepCameraAudio ?? false,
       fadeMs: json.fadeMs ?? 500,
       trimStartMs: json.trimStartMs ?? 0,
-      width: json.width ?? 1080,
+      width: json.width ?? 720,
       height: json.height ?? 1920,
       fps: json.fps ?? 30,
       boomerang: json.boomerang ?? false,
@@ -1493,29 +1497,16 @@ class MediaEngine extends Listenable {
     const candidates = isIOS
       ? ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4', 'video/webm']
       : [
-          'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-          'video/mp4',
           'video/webm;codecs=vp9,opus',
           'video/webm;codecs=vp8,opus',
           'video/webm',
+          'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+          'video/mp4',
         ];
     for (const type of candidates) {
       if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(type)) return type;
     }
     return '';
-  }
-
-  _buildFilterLut(filter, strength) {
-    if (filter !== 'warm' && filter !== 'cool') return null;
-    const rScale = filter === 'warm' ? 1 + 0.15 * strength : 1 - 0.12 * strength;
-    const bScale = filter === 'warm' ? 1 - 0.15 * strength : 1 + 0.15 * strength;
-    const rLut = new Uint8ClampedArray(256);
-    const bLut = new Uint8ClampedArray(256);
-    for (let i = 0; i < 256; i++) {
-      rLut[i] = Math.min(255, Math.max(0, Math.round(i * rScale)));
-      bLut[i] = Math.min(255, Math.max(0, Math.round(i * bScale)));
-    }
-    return { rLut, bLut };
   }
 
   _cssFilter(filter, strength) {
@@ -1524,6 +1515,12 @@ class MediaEngine extends Listenable {
     }
     if (filter === 'mono') {
       return `grayscale(${Math.round(100 * strength)}%)`;
+    }
+    if (filter === 'warm') {
+      return `sepia(${Math.round(18 * strength)}%) saturate(${Math.round(100 + 8 * strength)}%) hue-rotate(${-Math.round(8 * strength)}deg)`;
+    }
+    if (filter === 'cool') {
+      return `saturate(${Math.round(100 + 5 * strength)}%) hue-rotate(${Math.round(12 * strength)}deg) brightness(${Math.round(100 + 3 * strength)}%)`;
     }
     return 'none';
   }
@@ -1647,7 +1644,7 @@ class MediaEngine extends Listenable {
     video.src = sourceUrl;
 
     const frameBlobs = [];
-    const lut = this._buildFilterLut(recipe.filter, recipe.filterStrength);
+    const boomerangBitmaps = recipe.boomerang ? [] : null;
     const cssFilter = this._cssFilter(recipe.filter, recipe.filterStrength);
 
     try {
@@ -1692,23 +1689,16 @@ class MediaEngine extends Listenable {
         wCtx.drawImage(video, drawX, drawY, drawW, drawH);
         wCtx.restore();
 
-        if (lut) {
-          const img = wCtx.getImageData(0, 0, width, height);
-          const d = img.data;
-          const { rLut, bLut } = lut;
-          for (let i = 0; i < d.length; i += 4) {
-            d[i] = rLut[d[i]];
-            d[i + 2] = bLut[d[i + 2]];
-          }
-          wCtx.putImageData(img, 0, 0);
-        }
-
         if (frameBitmap) {
           wCtx.drawImage(frameBitmap, 0, 0, width, height);
         }
 
         const frameBlob = await new Promise((resolve) => workCanvas.toBlob(resolve, 'image/jpeg', 0.9));
-        frameBlobs.push(frameBlob);
+        if (boomerangBitmaps) {
+          boomerangBitmaps.push(await createImageBitmap(frameBlob));
+        } else {
+          frameBlobs.push(frameBlob);
+        }
         onProgress(0.55 * ((f + 1) / forwardFrames));
       }
     } finally {
@@ -1742,7 +1732,7 @@ class MediaEngine extends Listenable {
     }
 
     const mimeType = this._pickRecorderMime();
-    const bitrate = width === 720 ? 8000000 : width === 2160 ? 28000000 : 14000000;
+    const bitrate = width === 720 ? 3500000 : width === 1080 ? 6000000 : 12000000;
     const recorder = new MediaRecorder(stream, {
       ...(mimeType ? { mimeType } : {}),
       videoBitsPerSecond: bitrate,
@@ -1753,14 +1743,19 @@ class MediaEngine extends Listenable {
     };
 
     const sequenceIndices = [];
-    for (let i = 0; i < frameBlobs.length; i++) sequenceIndices.push(i);
+    const forwardFrameCount = boomerangBitmaps ? boomerangBitmaps.length : frameBlobs.length;
+    for (let i = 0; i < forwardFrameCount; i++) sequenceIndices.push(i);
     if (recipe.boomerang) {
-      for (let i = frameBlobs.length - 1; i >= 0; i--) sequenceIndices.push(i);
+      for (let i = forwardFrameCount - 1; i >= 0; i--) sequenceIndices.push(i);
     }
 
-    const firstBmp = await createImageBitmap(frameBlobs[sequenceIndices[0]]);
-    oCtx.drawImage(firstBmp, 0, 0, width, height);
-    firstBmp.close();
+    if (boomerangBitmaps) {
+      oCtx.drawImage(boomerangBitmaps[sequenceIndices[0]], 0, 0, width, height);
+    } else {
+      const firstBmp = await createImageBitmap(frameBlobs[sequenceIndices[0]]);
+      oCtx.drawImage(firstBmp, 0, 0, width, height);
+      firstBmp.close();
+    }
 
     const stopped = new Promise((resolve, reject) => {
       recorder.onstop = resolve;
@@ -1783,9 +1778,13 @@ class MediaEngine extends Listenable {
         const targetTime = startTime + idx * frameIntervalMs;
         const waitMs = targetTime - performance.now();
         if (waitMs > 2) await new Promise((r) => setTimeout(r, waitMs));
-        const bmp = await createImageBitmap(frameBlobs[sequenceIndices[idx]]);
-        oCtx.drawImage(bmp, 0, 0, width, height);
-        bmp.close();
+        if (boomerangBitmaps) {
+          oCtx.drawImage(boomerangBitmaps[sequenceIndices[idx]], 0, 0, width, height);
+        } else {
+          const bmp = await createImageBitmap(frameBlobs[sequenceIndices[idx]]);
+          oCtx.drawImage(bmp, 0, 0, width, height);
+          bmp.close();
+        }
         onProgress(0.65 + 0.35 * ((idx + 1) / totalFramesOut));
       }
       const remain = startTime + totalMs - performance.now();
@@ -1795,6 +1794,9 @@ class MediaEngine extends Listenable {
       if (audioSrc) try { audioSrc.stop(); } catch (_) {}
       if (audioCtx) await audioCtx.close().catch(() => {});
       stream.getTracks().forEach((t) => t.stop());
+      if (boomerangBitmaps) {
+        for (const bmp of boomerangBitmaps) bmp.close();
+      }
     }
 
     await stopped;
@@ -4069,7 +4071,7 @@ class BoothUI {
       render();
       try {
         const mime = this.app.media._pickRecorderMime();
-        const bitrate = event.recipe.width === 720 ? 8000000 : event.recipe.width === 2160 ? 32000000 : 16000000;
+        const bitrate = event.recipe.width === 720 ? 3500000 : event.recipe.width === 1080 ? 6000000 : 12000000;
         const chunks = [];
         recorder = new MediaRecorder(stream, {
           ...(mime ? { mimeType: mime } : {}),
