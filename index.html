@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="id" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#090A0F" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Arfaka 360 Studio</title>
+  <link rel="icon" type="image/png" href="assets/brand/arfaka-icon.png" />
+  <link rel="apple-touch-icon" href="assets/brand/arfaka-icon.png" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    if (window.tailwind) {
+      tailwind.config = {
+        darkMode: 'class',
+        theme: {
+          extend: {
+            colors: {
+              obsidian: '#090A0F',
+              studio: '#11131C',
+              violet: '#7C3AED',
+              cyan: '#06B6D4',
+              magenta: '#EC4899',
+              limebrand: '#C9F86A',
+            },
+          },
+        },
+      };
+    }
+  </script>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body class="bg-obsidian text-white antialiased">
+  <!-- Ambient Moving Mesh Aurora Backdrop -->
+  <div class="aurora-backdrop" aria-hidden="true">
+    <div class="aurora-blob aurora-1"></div>
+    <div class="aurora-blob aurora-2"></div>
+    <div class="aurora-blob aurora-3"></div>
+  </div>
+
+  <!-- Brand Loading Screen -->
+  <div id="loading-screen" class="loading-screen" role="status" aria-label="Memuat Arfaka Video Booth 360">
+    <div class="loading-aura"></div>
+    <div class="loading-mark-wrap">
+      <div class="loading-mark-clip">
+        <img src="assets/brand/arfaka-loading-mark.png" alt="Memuat Arfaka Video Booth 360" class="loading-mark-img" />
+      </div>
+    </div>
+    <div class="loading-tagline">ARFAKA 360 STUDIO</div>
+  </div>
+
+  <!-- Startup Error Fallback -->
+  <div id="startup-error-screen" class="startup-error hidden">
+    <div class="glass-card p-7 max-w-md text-center">
+      <p id="startup-error-text"></p>
+    </div>
+  </div>
+
+  <!-- Main Responsive Studio Shell (Mobile Portrait + Desktop Split-Screen Bento) -->
+  <div id="booth-app" class="booth-shell hidden">
+    <!-- Left / Primary Column: Navigation, Event List, Queue, Settings, or Stacked Subpage -->
+    <div class="studio-primary">
+      <div id="home-scaffold" class="scaffold">
+        <header class="app-bar">
+          <div class="app-bar-left">
+            <div class="brand-badge-icon">
+              <img src="assets/brand/arfaka-icon.png" alt="Arfaka" />
+            </div>
+            <div class="min-w-0">
+              <h1 id="home-title" class="app-bar-title">ARFAKA 360</h1>
+              <div class="app-bar-sub">KINETIC STUDIO</div>
+            </div>
+          </div>
+          <div id="home-actions" class="app-bar-actions"></div>
+        </header>
+
+        <main id="home-body" class="scaffold-body"></main>
+
+        <button id="home-fab" type="button" class="fab-extended hidden">
+          <span class="icon-slot" data-icon="add"></span>
+          <span>Buat Event</span>
+        </button>
+
+        <nav class="bottom-nav" aria-label="Navigasi utama">
+          <button type="button" class="nav-dest active" data-tab="0">
+            <span class="nav-pill"><span class="nav-icon"></span></span>
+            <span class="nav-label">Event</span>
+          </button>
+          <button type="button" class="nav-dest" data-tab="1">
+            <span class="nav-pill"><span class="nav-icon"></span></span>
+            <span class="nav-label">Antrean</span>
+          </button>
+          <button type="button" class="nav-dest" data-tab="2">
+            <span class="nav-pill"><span class="nav-icon"></span></span>
+            <span class="nav-label">Pengaturan</span>
+          </button>
+        </nav>
+      </div>
+
+      <!-- Mobile & Left-Pane Subpage Stack -->
+      <div id="subpage-stack" class="subpage-stack hidden"></div>
+    </div>
+
+    <!-- Right / Desktop Studio Stage (>= 1024px Split-Screen Bento Dashboard) -->
+    <aside id="desktop-stage" class="studio-stage" aria-label="Studio Live Stage">
+      <div id="desktop-stage-content" class="studio-stage-inner"></div>
+    </aside>
+  </div>
+
+  <!-- Fullscreen Idle Attract Mode Overlay -->
+  <div id="idle-screen" class="idle-screen hidden" role="button" tabindex="0" aria-label="Tap layar untuk mulai">
+    <div class="idle-aurora" aria-hidden="true"></div>
+    <div class="idle-particles" aria-hidden="true">
+      <span></span><span></span><span></span><span></span><span></span><span></span>
+    </div>
+    <div class="idle-center">
+      <div class="idle-ring-wrap">
+        <div class="idle-ring-outer"></div>
+        <div class="idle-ring-inner"></div>
+        <div class="idle-logo-pill">
+          <img src="assets/brand/arfaka-logo.png" alt="Arfaka Visual Studio" />
+        </div>
+      </div>
+      <div class="idle-kicker">360° VIDEO BOOTH EXPERIENCE</div>
+      <h2 class="idle-headline">STEP ON THE PLATFORM<br /><span class="idle-gradient-text">SPIN IN 360°</span></h2>
+      <div class="idle-cta-btn">
+        <span class="idle-cta-dot"></span>
+        <span>TAP LAYAR UNTUK MULAI</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bottom Sheet Modal (QR Viewer) -->
+  <div id="sheet-backdrop" class="sheet-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="sheet-card" class="sheet-card">
+      <div class="sheet-handle"></div>
+      <div id="sheet-content" class="sheet-content"></div>
+    </div>
+  </div>
+
+  <!-- Alert Dialog Modal -->
+  <div id="dialog-backdrop" class="dialog-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="dialog-card" class="dialog-card"></div>
+  </div>
+
+  <!-- Snackbar -->
+  <div id="snackbar" class="snackbar hidden" role="alert">
+    <span id="snackbar-text" class="snackbar-text"></span>
+    <button id="snackbar-close" type="button" class="snackbar-close" aria-label="Tutup">✕</button>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
